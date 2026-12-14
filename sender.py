@@ -66,7 +66,7 @@ def run_sw(sock, send_packet, logger, args, chunks):            # Stop-and-Wait 
         seq = 1 - seq                                           # Flip the sequence number for the next packet
     return send, resend, seq
 
-def run_gbn(sock, send_packet, logger, args, chunks):
+def run_gbn(sock, send_packet, logger, args, chunks):             # Go-Back-N sender
     M = 2 ** args.seqbits                                         # Existing seq numbers, default=256
     N = args.window                                               # Window size
     total = len(chunks)
@@ -122,6 +122,65 @@ def run_gbn(sock, send_packet, logger, args, chunks):
 
     return sent, resend, total % M                                # next seq number, used for FIN
 
+def run_sr(sock, send_packet, logger, args, chunks):              # Selective Repeat sender
+    M = 2 ** args.seqbits                                         # Existing seqs, default=256
+    N = args.window                                               # Window size
+    total = len(chunks)
+
+    base = 0                               # Index of the oldest not ACKed packet
+    next_indx = 0                          # Index of the next new packet to send
+    acked = [False] * total                # acked[i] is true once the packet i is ACKed
+    deadlines = {}                         # One timer per packet in flight
+    sent = 0                               # All the sent data packets
+    resent = 0                             # Resends only
+
+    while base < total:                    # Until every packet is ACKed 
+        # Fılling the window:
+        while next_indx < total and next_indx < base + N:
+            seq = next_indx % M
+            logger.log(f"SEND DATA {seq}")
+            send_packet(make_packet(DATA, seq, chunks[next_indx]))
+            sent += 1
+            deadlines[next_indx] = time.monotonic() + args.timeout     # start the packet's timer
+            next_indx += 1
+
+        # Wait until a packet arrives or the first timer runs out:
+        earliest = min(deadlines.values())
+        reply, _ = receive_before(sock, earliest)
+
+        # Timeout -> Resend the timeouted packets:
+        if reply is None:
+            now = time.monotonic()
+            for i in list(deadlines):
+                if deadlines[i] <= now:
+                    logger.log(f"TIMEOUT {i % M}")
+                    logger.log(f"RESEND DATA {i % M}")
+                    send_packet(make_packet(DATA, i % M, chunks[i]))
+                    sent += 1
+                    resent += 1
+                    deadlines[i] = now + args.timeout
+            continue
+
+        if isCorrupted(reply):
+            logger.log(f"RECV CORRUPT")
+            continue
+
+        ptype, ack, _, _ = parse_packet(reply)
+        logger.log(f"RECV {TYPE_NAMES[ptype]} {ack}")
+        if ptype != ACK:
+            continue
+
+        # ACK for a packet in flight:
+        offset = (ack - base) % M                                 # How far past the base is it
+        if offset < next_indx - base:                             # It's about a packet in flight
+            i = base + offset                                     # Its index
+            if not acked[i]:                                      # First ACK for this packet
+                acked[i] = True
+                del deadlines[i]                                  # Stop the timer
+            while base < next_indx and acked[base]:               # Slide base over ACKed packets in a row
+                base += 1
+    return sent, resent, total % M
+
 def close_connection (sock, send_packet, logger, args, fin_seq):  # Close the connection by sending a FIN packet and waiting for a FINACK
     fin = make_packet(FIN, fin_seq)                               # Create a FIN packet with the current sequence number and no data
 
@@ -172,6 +231,8 @@ def main():
         sent, retx, next_seq = run_sw(sock, send_packet, logger, args, chunks)
     elif args.proto == "gbn":
         sent, retx, next_seq = run_gbn(sock, send_packet, logger, args, chunks)
+    elif args.proto == "sr":
+        sent, retx, next_seq = run_sr(sock, send_packet, logger, args, chunks)
 
     elapsed = time.monotonic() - start                 # stop the stopwatch: all data is ACKed
     close_connection(sock, send_packet, logger, args, next_seq)   # say goodbye

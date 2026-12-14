@@ -44,6 +44,72 @@ def run_sw(sock, send_packet, logger, out):                     # Stop-and-Wait 
         logger.log(f"SEND ACK {seq}")                           # Send an ACK for the received packet
         send_packet(make_packet(ACK, seq), addr)                        
 
+def run_gbn(sock, send_packet, logger, out, seq_bits):         # Go-Back-N Receiver
+    M = 2 ** seq_bits                                           # Number of existing seqs, default=256
+    expected = 0                                                # Wanted seq num
+    last_ack = M - 1                                            # The last packet in order
+
+    while True:
+        packet, addr = receive_before(sock)                     #Wait for a packet
+
+        if isCorrupted(packet):                                 # Received corrupted packet
+            logger.log(f"RECV CORRUPT")
+            continue
+
+        ptype, seq, _, payload = parse_packet(packet)
+        logger.log(f"RECV {TYPE_NAMES[ptype]} {seq}")
+
+        if ptype == FIN:                                        # Sender is finished
+            return seq, addr
+        if ptype != DATA:                                       # Ignore everything else
+            continue
+
+        if seq == expected:
+            out.write(payload)                                  # Give it to the file
+            logger.log(f"DELIVER {seq}")
+            last_ack = seq                                      # It is now the last in order packet
+            expected = (expected + 1) % M   
+
+        logger.log(f"SEND ACK {last_ack}")                      #ACK the last in-order packet
+        send_packet(make_packet(ACK, last_ack), addr)
+
+def run_sr(sock, send_packet, logger, out, seq_bits, N):        # Selective Repeat receiver
+    M = 2**seq_bits                                             # Existing seq numbers, default=256
+    rcv_base = 0                                                # Seq of the next packet to be written
+    buffer = {}                                                 # Waiting packets will go here
+
+    while True:
+        packet, addr = receive_before(sock)                     # Wait for the packet
+
+        if isCorrupted(packet):
+            logger.log(f"RECV CORRUPT")
+            continue
+
+        ptype, seq, _, payload = parse_packet(packet)
+        logger.log(f"RECV {TYPE_NAMES[ptype]} {seq}")
+
+        if ptype == FIN:                                        # Sender is finished
+            return seq, addr
+        if ptype != DATA:                                       # Ignore everything else
+            continue
+
+        offset = (seq - rcv_base) % M                           # How far past rcv_base the packet is
+        
+        if offset < N:                                          # Inside the window
+            if seq not in buffer:                               # Not stored yet
+                buffer[seq] = payload                           # Keep it
+                if offset != 0:                                 # Not the one we need
+                    logger.log(f"BUFFER {seq}")                 # It waits in the buffer
+            while rcv_base in buffer:                           # Deliver everything in order and stop at a gap
+                out.write(buffer.pop(rcv_base))                 # Take it out of the buffer into the file
+                logger.log(f"DELIVER {rcv_base}")
+                rcv_base = (rcv_base + 1) % M                   # Need the next one (255 goes to 0)
+            logger.log(f"SEND ACK {seq}")
+            send_packet(make_packet(ACK, seq), addr)            # Send ACK
+        elif offset >= M-N:                                     # N packets before the window
+            logger.log(f"SEND ACK {seq}")
+            send_packet(make_packet(ACK, seq), addr)            # ACK again
+
 
 def answer_fin(sock, send_packet, logger, fin_seq, addr):       # Send a FINACK to the senderr
     logger.log(f"SEND FINACK {fin_seq}")
@@ -80,6 +146,10 @@ def main():
 
     if args.proto == "sw":
         fin_seq, sender_addr = run_sw(sock, send_packet, logger, out)
+    elif args.proto == "gbn":
+        fin_seq, sender_addr = run_gbn(sock, send_packet, logger, out, args.seqbits)
+    elif args.proto == "sr":
+        fin_seq, sender_addr = run_sr(sock, send_packet, logger, out, args.seqbits, args.window)
 
     out.close()
     answer_fin(sock, send_packet, logger, fin_seq, sender_addr)
