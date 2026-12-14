@@ -14,6 +14,7 @@ venv/
 Thumbs.db
 
 # log files
+*.bin
 *.log
 
 # the assignment handout
