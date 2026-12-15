@@ -16,6 +16,7 @@ Thumbs.db
 # log files
 *.bin
 *.log
+results/
 
 # the assignment handout
 rdt_assignment.pdf
